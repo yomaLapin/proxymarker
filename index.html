@@ -496,7 +496,7 @@
     <!-- v1.5.8: 기존 버튼 ID를 유지하여 기능 로직을 그대로 재사용합니다. -->
     <div id="drawer-backdrop" aria-hidden="true"></div>
     <nav id="app-drawer" aria-label="Menu" aria-hidden="true">
-        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.4)</span></div>
+        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.5)</span></div>
         <span id="offline-badge" style="display:none; font-size:10px; color:#ffcc00; margin-bottom:5px;">(Offline)</span>
         <label class="drawer-action" for="video-upload">Open(file)</label>
         <input type="file" id="video-upload" accept="video/*, audio/*" style="display:none;">
@@ -525,7 +525,7 @@
     <div id="view-check" class="app-body active-view">
         <div class="panel-left">
             <div id="video-container">
-                <video id="video-player" playsinline></video>
+                <video id="video-player" playsinline preload="auto"></video>
                 <div id="play-indicator">▶</div>
                 <div id="seek-overlay" aria-hidden="true">
                     <div id="seek-offset">▶ +0.0초</div>
@@ -537,7 +537,7 @@
                     <button type="button" id="srt-undo" aria-label="시간 기록 취소" title="Undo" disabled>↶</button>
                     <button type="button" id="srt-redo" aria-label="취소한 기록 복원" title="Redo" disabled>↷</button>
                 </div>
-                <div id="video-placeholder" style="position: absolute; color: #888; text-align: center; pointer-events: none; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 100%;">
+                <div id="video-placeholder" role="status" aria-live="polite" style="position: absolute; color: #888; text-align: center; pointer-events: none; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 100%; padding: 0 12px; white-space: pre-line; text-shadow: 0 1px 4px #000;">
                     영상을 불러와주세요.
                 </div>
             </div>
@@ -628,6 +628,7 @@
                 <input type="text" id="read-start-tc" value="01:00:00:00" placeholder="01:00:00:00" inputmode="text" style="width: 104px;" aria-label="Resolve 타임라인 시작 타임코드">
             </div>
         </div>
+        <div id="read-video-status" role="status" aria-live="polite" style="display:none; padding:8px 12px; color:#ffcc80; font-size:12px; white-space:pre-line;"></div>
         <div id="read-list-container">
             <!-- 마커 리스트 동적 생성 -->
         </div>
@@ -673,6 +674,15 @@
         let state = { markers: [], records: [] };
         let currentVideoInfo = null;
         let currentVideoId = null;
+        // v1.6.5: 파일 선택마다 별도의 세션. 동일 파일을 다시 선택해도 구분합니다.
+        let videoSession = null;
+        let videoGeneration = 0;
+        const VIDEO_DELAY_MS = 15000;
+        const isCurrentVideoSession = session => videoSession === session;
+        const projectBlocked = () => !!videoSession && !currentVideoId;
+        const mediaReady = () => !!videoSession && videoSession.metadata &&
+            videoSession.phase !== 'media-failed' && !video.error && video.readyState >= 1;
+        const projectReady = () => !!currentVideoId && mediaReady();
 
 
         const DB_NAME = 'ProxyMarkerDB';
@@ -719,9 +729,11 @@
             return new Promise((resolve, reject) => {
                 const tx = db.transaction(storeName, 'readwrite');
                 const store = tx.objectStore(storeName);
-                const req = store.put(data);
-                req.onsuccess = () => resolve();
-                req.onerror = () => reject(req.error);
+                store.put(data);
+                // 요청 성공이 아니라 트랜잭션 커밋을 기다립니다.
+                tx.oncomplete = () => resolve();
+                tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+                tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
             });
         }
 
@@ -891,11 +903,9 @@
 
         async function loadProject(id) {
             const project = await dbGet('projects', id);
-            if (project && project.records) {
-                state.records = project.records;
-            } else {
-                state.records = []; 
-            }
+            // 읽기만 수행하고, 현재 세션인지 확인한 호출자가 한 번에 반영합니다.
+            if (project && !Array.isArray(project.records)) throw new Error('Invalid marker project');
+            return project ? project.records : [];
         }
 
 
@@ -935,59 +945,252 @@
         }
 
 
-        fileInput.addEventListener('change', (e) => {
-            const file = e.target.files[0];
-            if (file) {
-                const url = URL.createObjectURL(file);
-                video.src = url;
-                videoPlaceholder.style.display = 'none';
-                
-                video.onloadedmetadata = async () => {
-                    const dur = video.duration;
-                    currentVideoInfo = {
-                        name: file.name,
-                        size: file.size,
-                        lastModified: file.lastModified,
-                        duration: dur
-                    };
-                    currentVideoId = `${file.name}_${file.size}_${file.lastModified}_${Math.floor(dur)}`;
-                    
-                    await loadProject(currentVideoId);
-                    await loadSrtProject(currentVideoId);
+        // v1.6.5: 영상 리소스 수명, 메타데이터, 첫 프레임, DB 복원을 분리합니다.
+        function videoLog(session, event, extra = {}) {
+            // 파일명/경로/Blob URL/프로젝트 ID/본문/오류 메시지는 기록하지 않습니다.
+            console.info('[ProxyMarker video]', event, {
+                selection: session.generation, readyState: video.readyState,
+                networkState: video.networkState, errorCode: video.error?.code ?? null, ...extra
+            });
+        }
 
+        function showVideoStatus(message = '') {
+            videoPlaceholder.textContent = message;
+            videoPlaceholder.style.display = message ? 'block' : 'none';
+            const listStatus = document.getElementById('read-video-status');
+            listStatus.textContent = message;
+            listStatus.style.display = message ? 'block' : 'none';
+            updatePlayIndicator();
+        }
 
-                    if (window.legacyRecords) {
-                        if (confirm("이전에 작업하던 마커 기록이 존재합니다. 이 영상(프로젝트)에 연결하시겠습니까?")) {
-                            state.records = window.legacyRecords;
-                            delete window.legacyRecords;
-                            localStorage.removeItem('proxyMarkerState');
-                            await saveProject();
-                        } else {
-                            if(confirm("기존 기록을 삭제하시겠습니까?")) {
-                                delete window.legacyRecords;
-                                localStorage.removeItem('proxyMarkerState');
-                            }
-                        }
-                    }
-
-
-                    renderMarkerList();
-                    renderProgressDots();
-                    updateMarkerState();
-                    updatePlayIndicator();
-                    updateTimeOverlay();
-                    
-                    if (viewRead.classList.contains('active-view')) {
-                        renderReadView();
-                    }
-                };
+        function refreshVideoStatus(session) {
+            if (!isCurrentVideoSession(session)) return;
+            if (session.phase === 'media-failed') return;
+            if (session.phase === 'restore-failed') {
+                showVideoStatus('영상 준비 완료 · 프로젝트 복원 실패\n기존 저장 데이터 보호를 위해 편집이 잠겼습니다. Open(file)로 다시 선택해 주세요.');
+            } else if (!session.metadata) {
+                showVideoStatus(session.delayed ? '영상 정보 로딩이 지연되고 있습니다.\n계속 기다리거나 Open(file)로 다시 선택할 수 있습니다.' : '영상 불러오는 중…');
+            } else if (session.phase === 'restoring') {
+                showVideoStatus('영상 정보 확인 완료 · 프로젝트 복원 중…');
+            } else if (!session.frame) {
+                showVideoStatus(session.frameDelayed ? '첫 화면 준비가 지연되고 있습니다.\n화면을 눌러 재생하거나 Open(file)로 다시 선택할 수 있습니다.' : '첫 화면 준비 중… (화면을 눌러 재생할 수 있습니다.)');
+            } else {
+                showVideoStatus('');
             }
-            e.target.value = ''; 
+        }
+
+        function refreshProjectViews() {
+            renderMarkerList();
+            renderProgressDots();
+            updateMarkerState();
+            renderSrtParagraphs();
+            updatePlayIndicator();
+            updateTimeOverlay();
+            if (viewRead.classList.contains('active-view')) renderReadView();
+        }
+
+        function disposeVideoSession(session) {
+            if (!session) return;
+            clearTimeout(session.delayTimer);
+            clearTimeout(session.frameTimer);
+            clearInterval(session.pollTimer);
+            session.listeners.forEach(([type, listener]) => video.removeEventListener(type, listener));
+            session.listeners.length = 0;
+        }
+
+        function detachVideoSource(session) {
+            video.pause();
+            video.removeAttribute('src');
+            video.load(); // 이전 리소스 선택/디코딩을 중단한 뒤 URL을 해제합니다.
+            if (session?.url) {
+                URL.revokeObjectURL(session.url);
+                session.url = null;
+            }
+        }
+
+        function failVideoSession(session, errorName = '') {
+            if (!isCurrentVideoSession(session) || session.phase === 'media-failed') return;
+            const code = video.error?.code;
+            videoLog(session, 'media-error', { errorName });
+            session.phase = 'media-failed';
+            session.file = null;
+            disposeVideoSession(session);
+            try { detachVideoSource(session); }
+            catch (error) { videoLog(session, 'detach-failed', { errorName: error.name }); }
+            const reasons = { 1: '로딩 중단', 2: '파일 읽기 또는 접근 오류', 3: '영상 디코딩 오류', 4: '지원하지 않는 파일 또는 형식' };
+            showVideoStatus(`영상 불러오기 실패 (${reasons[code] || '파일 접근 또는 초기화 오류'}${code ? `, 코드 ${code}` : ''})\nOpen(file)로 다시 선택해 주세요.`);
+            refreshProjectViews();
+        }
+
+        async function restoreVideoProject(session) {
+            // initApp과 기존 저장이 끝난 다음 읽되, 오래된 세션은 화면을 변경하지 않습니다.
+            await appReady;
+            if (!isCurrentVideoSession(session) || session.phase !== 'restoring') return;
+            const results = await Promise.allSettled([
+                loadProject(session.id), loadSrtProject(session.id)
+            ]);
+            if (!isCurrentVideoSession(session) || session.phase !== 'restoring') return;
+            if (video.error) { failVideoSession(session); return; }
+            results.forEach((result, index) => videoLog(session, 'project-restore-' + result.status, {
+                store: index === 0 ? 'projects' : 'srtProjects',
+                ...(result.status === 'rejected' ? { errorName: result.reason?.name || 'Error' } : {})
+            }));
+            if (results.some(result => result.status === 'rejected')) {
+                // 읽기 실패를 신규 빈 프로젝트로 처리하지 않습니다. 저장/수정 잠금 유지.
+                session.phase = 'restore-failed';
+                refreshVideoStatus(session);
+                refreshProjectViews();
+                return;
+            }
+            let records = results[0].value;
+            let restoredSrt = results[1].value;
+            let attachSrt = false;
+            if (pendingSrtJsonImport) {
+                attachSrt = !restoredSrt.entries.length || confirm(
+                    `선택한 영상에 기존 SRT 작업(${restoredSrt.entries.length}문단)이 있습니다.\n` +
+                    '먼저 불러온 SRTjson으로 현재 영상의 SRT 작업을 교체하시겠습니까?\n' +
+                    '취소하면 기존 작업을 복원합니다. 마커 데이터는 변경하지 않습니다.'
+                );
+                if (attachSrt) restoredSrt = srtState;
+            }
+            let legacyToSave = null;
+            if (window.legacyRecords) {
+                if (confirm('이전에 작업하던 마커 기록이 존재합니다. 이 영상(프로젝트)에 연결하시겠습니까?')) {
+                    legacyToSave = window.legacyRecords;
+                    records = legacyToSave;
+                } else if (confirm('기존 기록을 삭제하시겠습니까?')) {
+                    delete window.legacyRecords;
+                    localStorage.removeItem('proxyMarkerState');
+                }
+            }
+            // 이 지점부터 화면 반영까지 await 없음: 두 데이터와 프로젝트 ID를 함께 확정.
+            state.records = records;
+            srtState = restoredSrt;
+            pendingSrtJsonImport = false;
+            importedSrtVideoInfo = null;
+            currentVideoInfo = session.info;
+            currentVideoId = session.id;
+            session.phase = 'ready';
+            refreshProjectViews();
+            refreshVideoStatus(session);
+            videoLog(session, 'project-restore-complete');
+            // 기존 명시적 백업 연결 동작은 유지. 저장은 확정된 ID의 스냅샷으로 수행합니다.
+            if (attachSrt) {
+                saveSrtProject().catch(() => {}); // 기존 저장 오류 안내 사용
+            }
+            if (legacyToSave) {
+                saveProject().then(() => {
+                    if (window.legacyRecords === legacyToSave) {
+                        delete window.legacyRecords;
+                        localStorage.removeItem('proxyMarkerState');
+                    }
+                }).catch(error => {
+                    videoLog(session, 'legacy-save-failed', { errorName: error.name });
+                    if (isCurrentVideoSession(session)) alert('이전 마커 기록 저장에 실패했습니다. 원본 기록은 유지됩니다.');
+                });
+            }
+        }
+
+        function inspectVideoSession(session) {
+            if (!isCurrentVideoSession(session) || session.phase === 'media-failed' || !session.url) return;
+            if (video.src !== session.url) return;
+            if (video.error) { failVideoSession(session); return; }
+            if (video.currentSrc !== session.url) return;
+            if (!session.metadata && video.readyState >= 1 && Number.isFinite(video.duration) && video.duration >= 0) {
+                session.metadata = true; // 이벤트/폴링의 중복 복원 방지
+                session.phase = 'restoring';
+                clearTimeout(session.delayTimer);
+                const dur = video.duration;
+                session.info = { name: session.file.name, size: session.file.size,
+                    lastModified: session.file.lastModified, duration: dur };
+                session.id = `${session.file.name}_${session.file.size}_${session.file.lastModified}_${Math.floor(dur)}`;
+                session.file = null; // Object URL이 리소스를 유지합니다.
+                try { video.playbackRate = document.body.classList.contains('srt-mode') ? 1 : speeds[currentSpeedIdx]; }
+                catch (error) { videoLog(session, 'playback-rate-unavailable', { errorName: error.name }); }
+                videoLog(session, 'metadata-ready');
+                session.frameTimer = setTimeout(() => {
+                    if (!isCurrentVideoSession(session) || session.frame || session.phase === 'media-failed') return;
+                    session.frameDelayed = true;
+                    videoLog(session, 'first-frame-delayed');
+                    refreshVideoStatus(session);
+                }, VIDEO_DELAY_MS);
+                refreshVideoStatus(session);
+                updateTimeOverlay();
+                restoreVideoProject(session).catch(error => {
+                    if (!isCurrentVideoSession(session) || session.phase !== 'restoring') return;
+                    videoLog(session, 'project-restore-failed', { errorName: error.name });
+                    session.phase = 'restore-failed';
+                    refreshVideoStatus(session);
+                    refreshProjectViews();
+                });
+            }
+            if (session.metadata && !session.frame && video.readyState >= 2) {
+                session.frame = true;
+                clearTimeout(session.frameTimer);
+                clearInterval(session.pollTimer);
+                videoLog(session, 'first-frame-ready');
+                refreshVideoStatus(session);
+            }
+        }
+
+        fileInput.addEventListener('change', e => {
+            const file = e.target.files?.[0];
+            e.target.value = ''; // 동일한 파일을 다시 선택할 수 있도록 즉시 비움
+            if (!file) return;
+            const previous = videoSession;
+            const session = { generation: ++videoGeneration, file, url: null, phase: 'loading',
+                metadata: false, frame: false, delayed: false, frameDelayed: false, listeners: [] };
+            videoSession = session; // 먼저 이전 비동기 결과를 무효화
+            videoLog(session, 'file-selected', { sizeBytes: file.size });
+            disposeVideoSession(previous);
+            currentVideoId = null;
+            currentVideoInfo = null;
+            state.records = [];
+            if (!pendingSrtJsonImport) { srtState = emptySrtState(); importedSrtVideoInfo = null; }
+            if (activePointerId !== null && videoContainer.hasPointerCapture(activePointerId)) {
+                videoContainer.releasePointerCapture(activePointerId);
+            }
+            activePointerId = null;
+            isPointerSwiping = false;
+            hideSeekOverlay();
+            progressFill.style.width = '0%';
+            showVideoStatus('영상 불러오는 중…');
+            try {
+                detachVideoSource(previous);
+                refreshProjectViews();
+                session.url = URL.createObjectURL(file);
+                const listen = (type, listener) => {
+                    video.addEventListener(type, listener);
+                    session.listeners.push([type, listener]);
+                };
+                // src 설정 전에 리스너를 연결합니다. readyState 검사로 이벤트 누락을 보완합니다.
+                ['loadedmetadata', 'loadeddata', 'canplay', 'durationchange'].forEach(type => listen(type, () => {
+                    if (!isCurrentVideoSession(session) || video.currentSrc !== session.url) return;
+                    if (type === 'loadedmetadata') videoLog(session, type);
+                    inspectVideoSession(session);
+                }));
+                listen('error', () => {
+                    if (isCurrentVideoSession(session) && video.src === session.url && video.error) failVideoSession(session);
+                });
+                session.delayTimer = setTimeout(() => {
+                    if (!isCurrentVideoSession(session) || session.metadata || session.phase === 'media-failed') return;
+                    session.delayed = true;
+                    videoLog(session, 'metadata-delayed');
+                    refreshVideoStatus(session); // 안내만 하고 로딩을 중단하지 않습니다.
+                }, VIDEO_DELAY_MS);
+                session.pollTimer = setInterval(() => inspectVideoSession(session), 500);
+                video.src = session.url;
+                videoLog(session, 'load-start');
+                video.load();
+                inspectVideoSession(session);
+            } catch (error) {
+                failVideoSession(session, error.name);
+            }
         });
 
 
         function updateMarkerState() {
-            const isVideoReady = video.src && video.readyState >= 1;
+            const isVideoReady = projectReady();
             const btns = document.querySelectorAll('.marker-btn:not(.empty)');
             btns.forEach(btn => {
                 if (isVideoReady) {
@@ -1000,7 +1203,7 @@
 
 
         function updatePlayIndicator() {
-            if (!video.src || video.readyState === 0) {
+            if (!mediaReady() || videoPlaceholder.style.display !== 'none') {
                 playIndicator.style.opacity = '0';
                 return;
             }
@@ -1013,7 +1216,7 @@
 
 
         function updateTimeOverlay() {
-            if (!video.src || video.readyState === 0) {
+            if (!mediaReady()) {
                 timeOverlay.innerText = "00:00:00 / 00:00:00";
             } else {
                 timeOverlay.innerText = `${formatHHMMSS(video.currentTime)} / ${formatHHMMSS(video.duration)}`;
@@ -1027,7 +1230,7 @@
         video.addEventListener('seeked', () => { updateTimeOverlay(); });
         video.addEventListener('timeupdate', () => {
             updateTimeOverlay();
-            if (!video.duration) return;
+            if (!mediaReady() || !video.duration) return;
             const percentage = (video.currentTime / video.duration) * 100;
             progressFill.style.width = `${percentage}%`;
         });
@@ -1090,7 +1293,7 @@
 
 
         videoContainer.addEventListener('pointerdown', (e) => {
-            if (!video.src || video.readyState === 0) return;
+            if (!mediaReady()) return;
             if (activePointerId !== null || (e.pointerType === 'mouse' && e.button !== 0)) return;
 
 
@@ -1140,7 +1343,7 @@
             if (isPointerSwiping) {
                 // 손을 뗀 뒤에도 이동 결과를 0.85초간 보여줌
                 hideSeekOverlay(850);
-            } else if (video.src && video.readyState >= 1) {
+            } else if (mediaReady()) {
                 if (video.paused) {
                     video.play().catch(err => console.error("비디오 재생 실패:", err));
                 } else {
@@ -1162,7 +1365,7 @@
 
         // --- 프로그레스 바 제어 ---
         function handleProgressInteract(e) {
-            if (!video.duration) return;
+            if (!mediaReady() || !video.duration) return;
             const rect = progressBar.getBoundingClientRect();
             const clientX = e.touches ? e.touches[0].clientX : e.clientX; 
             let pos = (clientX - rect.left) / rect.width;
@@ -1239,7 +1442,7 @@
 
 
         async function addRecord(markerInfo) {
-            if (!video.src || video.readyState === 0) return;
+            if (!projectReady()) return;
 
 
             const record = {
@@ -1278,7 +1481,7 @@
                     </div>
                 `;
                 item.addEventListener('click', () => {
-                    if (!video.src || video.readyState === 0) return;
+                    if (!mediaReady()) return;
                     video.currentTime = record.time;
                     video.pause();
                     updateTimeOverlay();
@@ -1291,6 +1494,7 @@
 
 
         window.editNote = async (recordId) => {
+            if (!currentVideoId) return;
             const record = state.records.find(r => r.id === recordId);
             if(record) {
                 const newNote = prompt("메모를 입력하세요:", record.note);
@@ -1305,6 +1509,7 @@
 
 
         window.deleteRecord = async (recordId) => {
+            if (!currentVideoId) return;
             state.records = state.records.filter(r => r.id !== recordId);
             await saveProject();
             renderMarkerList();
@@ -1330,10 +1535,14 @@
 
         jsonLoadInput.addEventListener('change', (e) => {
             const file = e.target.files[0];
+            e.target.value = '';
             if (!file) return;
+            if (projectBlocked()) return alert('영상과 프로젝트 준비가 완료된 후 다시 시도해 주세요.');
+            const generation = videoGeneration;
             const reader = new FileReader();
             reader.onload = async (ev) => {
                 try {
+                    if (generation !== videoGeneration || projectBlocked()) return;
                     const data = JSON.parse(ev.target.result);
                     if (data.format !== 'ProxyMarkerBackup') throw new Error("지원하지 않는 파일 형식입니다.");
                     
@@ -1355,6 +1564,7 @@
                     });
 
 
+                    if (generation !== videoGeneration || projectBlocked()) return;
                     if (data.markers && confirm("백업 파일의 공통 마커 설정(이름/색상)을 덮어쓰시겠습니까?")) {
                         state.markers = data.markers;
                         await saveGlobalSettings();
@@ -1362,6 +1572,7 @@
                     }
 
 
+                    if (generation !== videoGeneration || projectBlocked()) return;
                     if (currentVideoId === vidInfo.id) {
                         state.records = recs;
                         renderMarkerList();
@@ -1372,7 +1583,7 @@
                         alert("데이터가 보관되었습니다. 해당 영상을 불러오면 연결됩니다.");
                     }
                 } catch(err) {
-                    alert("백업 파일 읽기 실패: " + err.message);
+                    if (generation === videoGeneration) alert("백업 파일 읽기 실패: " + err.message);
                 }
                 e.target.value = '';
             };
@@ -1798,6 +2009,7 @@
 
                 const checkbox = item.querySelector('.complete-checkbox');
                 checkbox.addEventListener('change', async (e) => {
+                    if (!currentVideoId) return;
                     const rec = state.records.find(r => r.id === record.id);
                     if (rec) {
                         rec.isCompleted = e.target.checked;
@@ -1848,45 +2060,20 @@
             srtState.selectedIndex = Math.min(safe.selectedIndex, Math.max(0, safe.entries.length - 1));
         }
         async function loadSrtProject(videoId) {
-            try {
-                // 이전 비디오의 자동 저장이 미처 끝나지 않았더라도 로드 순서를 보장합니다.
-                await srtSaveQueue.catch(() => {});
-                const saved = await dbGet('srtProjects', videoId);
-                // 비디오 전환 중 예전 영상의 비동기 결과가 덮어쓰지 않도록 확인.
-                if (currentVideoId !== videoId) return;
-                if (pendingSrtJsonImport) {
-                    const hasExisting = Array.isArray(saved?.entries) && saved.entries.length > 0;
-                    const accept = !hasExisting || confirm(
-                        `선택한 영상에 기존 SRT 작업(${saved.entries.length}문단)이 있습니다.\n` +
-                        '먼저 불러온 SRTjson으로 현재 영상의 SRT 작업을 교체하시겠습니까?\n' +
-                        '취소하면 기존 작업을 복원합니다. 마커 데이터는 변경하지 않습니다.'
-                    );
-                    pendingSrtJsonImport = false;
-                    if (accept) {
-                        // JSON 원본 영상이 달라도 현재 선택한 영상에 연결하여 저장합니다.
-                        await saveSrtProject();
-                        renderSrtParagraphs();
-                        return;
-                    }
-                    importedSrtVideoInfo = null;
-                }
-                if (saved) {
-                    srtState = {
-                        fileName: String(saved.fileName || ''),
-                        entries: (Array.isArray(saved.entries) ? saved.entries : []).map(cleanSrtEntry),
-                        selectedIndex: Math.max(0, Number(saved.selectedIndex) || 0),
-                        undo: (Array.isArray(saved.undo) ? saved.undo : []).slice(-SRT_HISTORY_LIMIT).map(cleanSrtSnapshot),
-                        redo: (Array.isArray(saved.redo) ? saved.redo : []).slice(-SRT_HISTORY_LIMIT).map(cleanSrtSnapshot)
-                    };
-                    srtState.selectedIndex = Math.min(srtState.selectedIndex, Math.max(0, srtState.entries.length - 1));
-                } else srtState = emptySrtState();
-                renderSrtParagraphs();
-            } catch (error) {
-                console.error('SRT 작업 복원 오류:', error);
-                srtState = emptySrtState();
-                renderSrtParagraphs();
-                alert('SRT 작업 데이터 복원에 실패했습니다. 저장 공간을 확인해 주세요.');
-            }
+            // 기존 자동 저장이 끝난 뒤 읽기만 합니다. 오류는 호출자에게 전달합니다.
+            await srtSaveQueue.catch(() => {});
+            const saved = await dbGet('srtProjects', videoId);
+            if (!saved) return emptySrtState();
+            if (!Array.isArray(saved.entries)) throw new Error('Invalid SRT project');
+            const restored = {
+                fileName: String(saved.fileName || ''),
+                entries: saved.entries.map(cleanSrtEntry),
+                selectedIndex: Math.max(0, Number(saved.selectedIndex) || 0),
+                undo: (Array.isArray(saved.undo) ? saved.undo : []).slice(-SRT_HISTORY_LIMIT).map(cleanSrtSnapshot),
+                redo: (Array.isArray(saved.redo) ? saved.redo : []).slice(-SRT_HISTORY_LIMIT).map(cleanSrtSnapshot)
+            };
+            restored.selectedIndex = Math.min(restored.selectedIndex, Math.max(0, restored.entries.length - 1));
+            return restored;
         }
         function saveSrtProject() {
             if (!currentVideoId || !db) return Promise.resolve();
@@ -2000,15 +2187,19 @@
             const file = event.target.files?.[0];
             event.target.value = ''; // 같은 JSON을 다시 선택할 수 있도록 초기화
             if (!file) return;
+            if (projectBlocked()) return alert('영상과 프로젝트 준비가 완료된 후 다시 시도해 주세요.');
+            const generation = videoGeneration;
             if (!/\.json$/i.test(file.name)) return alert('JSON(.json) 파일을 선택해 주세요.');
             if (file.size > 80 * 1024 * 1024) return alert('SRTjson 파일은 80MB 이하만 지원합니다.');
             try {
                 const parsed = parseSrtBackup(JSON.parse((await file.text()).replace(/^\uFEFF/, '')));
+                if (generation !== videoGeneration || projectBlocked()) return;
                 const sourceVideo = parsed.videoInfo?.name || '정보 없음';
                 const activeVideo = currentVideoInfo?.name || '미선택';
                 const replaceNotice = srtState.entries.length ? `현재 SRT 작업 ${srtState.entries.length}개 문단은 교체됩니다.\n` : '';
                 if (!confirm(`SRTjson 백업을 불러오시겠습니까?\n\n백업 영상: ${sourceVideo}\n현재 영상: ${activeVideo}\n문단: ${parsed.state.entries.length}개\n\n${replaceNotice}영상이 달라도 가져오며, 기존 마커 기록은 변경하지 않습니다.`)) return;
                 await srtSaveQueue.catch(() => {});
+                if (generation !== videoGeneration || projectBlocked()) return;
                 srtState = parsed.state;
                 importedSrtVideoInfo = parsed.videoInfo;
                 pendingSrtJsonImport = !currentVideoId;
@@ -2018,10 +2209,10 @@
                     // 현재 영상에 연결하되 마커 전용 projects와 settings는 변경하지 않습니다.
                     await saveSrtProject();
                 }
-                setAppView('srt');
+                if (generation === videoGeneration) setAppView('srt');
             } catch (error) {
                 console.error('SRTjson 불러오기 실패:', error);
-                alert('SRTjson 불러오기 실패: ' + error.message);
+                if (generation === videoGeneration) alert('SRTjson 불러오기 실패: ' + error.message);
             }
         });
 
@@ -2047,7 +2238,7 @@
                 time.textContent = formatTime(record.time);
                 chip.append(dot, time);
                 chip.addEventListener('click', () => {
-                    if (!video.src || video.readyState < 1) return;
+                    if (!mediaReady()) return;
                     video.currentTime = Math.max(0, record.time);
                     video.pause();
                     updateTimeOverlay();
@@ -2070,10 +2261,10 @@
             const entries = srtState.entries;
             const finished = entries.filter(e => isSrtTime(e.start) && isSrtTime(e.end) && e.end > e.start).length;
             srtTextCount.textContent = entries.length ? `${srtState.fileName} · ${finished}/${entries.length}` : 'TXT를 불러와주세요';
-            srtStartBtn.disabled = !entries.length || !currentVideoId;
-            srtEndBtn.disabled = !entries.length || !currentVideoId;
-            srtUndoBtn.disabled = !srtState.undo.length;
-            srtRedoBtn.disabled = !srtState.redo.length;
+            srtStartBtn.disabled = !entries.length || !projectReady();
+            srtEndBtn.disabled = !entries.length || !projectReady();
+            srtUndoBtn.disabled = projectBlocked() || !srtState.undo.length;
+            srtRedoBtn.disabled = projectBlocked() || !srtState.redo.length;
             if (!entries.length) {
                 const empty = document.createElement('div');
                 empty.className = 'srt-no-text';
@@ -2104,7 +2295,7 @@
                 times.append(start,end);
                 row.append(top,times);
                 row.addEventListener('click', () => {
-                    if (srtState.selectedIndex === index) return;
+                    if (projectBlocked() || srtState.selectedIndex === index) return;
                     srtState.selectedIndex = index;
                     srtTextList.querySelectorAll('.srt-paragraph').forEach((el,i) => {
                         el.classList.toggle('selected', i === index);
@@ -2117,7 +2308,7 @@
             srtTextList.appendChild(fragment);
         }
         function setSrtTime(which) {
-            if (!currentVideoId || video.readyState < 1) return alert('영상을 먼저 불러와주세요.');
+            if (!projectReady()) return alert('영상과 프로젝트를 먼저 불러와주세요.');
             const selected = srtState.entries[srtState.selectedIndex];
             if (!selected) return alert('TXT 문단을 먼저 불러와주세요.');
             if (!Number.isFinite(video.currentTime)) return;
@@ -2136,7 +2327,7 @@
         srtStartBtn.addEventListener('click', () => setSrtTime('start'));
         srtEndBtn.addEventListener('click', () => setSrtTime('end'));
         srtUndoBtn.addEventListener('click', () => {
-            if (!srtState.undo.length) return;
+            if (projectBlocked() || !srtState.undo.length) return;
             srtState.redo.push(snapshotSrt());
             restoreSrtSnapshot(srtState.undo.pop());
             const scrollTop = srtTextList.scrollTop;
@@ -2145,7 +2336,7 @@
             void saveSrtProject();
         });
         srtRedoBtn.addEventListener('click', () => {
-            if (!srtState.redo.length) return;
+            if (projectBlocked() || !srtState.redo.length) return;
             srtState.undo.push(snapshotSrt());
             restoreSrtSnapshot(srtState.redo.pop());
             const scrollTop = srtTextList.scrollTop;
@@ -2161,11 +2352,13 @@
             const file = event.target.files && event.target.files[0];
             event.target.value = '';
             if (!file) return;
-            if (!currentVideoId) return alert('먼저 영상 파일을 Open(file)로 불러와주세요.');
+            if (!projectReady()) return alert('먼저 영상 파일을 Open(file)로 불러와주세요.');
+            const generation = videoGeneration;
             if (!/\.txt$/i.test(file.name)) return alert('TXT(.txt) 파일만 지원합니다.');
             if (file.size > 2 * 1024 * 1024) return alert('TXT 파일 크기는 2MB 이하여야 합니다.');
             try {
                 const text = (await file.text()).replace(/^\uFEFF/,'');
+                if (generation !== videoGeneration || !projectReady()) return;
                 const lines = text.split(/\r\n|\r|\n/).map(x=>x.trim()).filter(Boolean);
                 if (!lines.length) return alert('TXT에 문장이 없습니다. 엔터로 문단을 구분해 주세요.');
                 if (srtState.entries.length) {
@@ -2177,10 +2370,10 @@
                 renderSrtParagraphs();
                 srtTextList.scrollTop = 0;
                 await saveSrtProject();
-                setAppView('srt');
+                if (generation === videoGeneration) setAppView('srt');
             } catch(error) {
                 console.error('TXT 불러오기 오류:', error);
-                alert('TXT를 읽는 동안 문제가 발생했습니다: ' + error.message);
+                if (generation === videoGeneration) alert('TXT를 읽는 동안 문제가 발생했습니다: ' + error.message);
             }
         });
         srtExportBtn.addEventListener('click', () => {
@@ -2219,7 +2412,7 @@
         }
 
 
-        initApp();
+        const appReady = initApp();
     </script>
 </body>
 </html>

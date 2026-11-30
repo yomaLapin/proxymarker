@@ -507,7 +507,7 @@
     <!-- v1.5.8: 기존 버튼 ID를 유지하여 기능 로직을 그대로 재사용합니다. -->
     <div id="drawer-backdrop" aria-hidden="true"></div>
     <nav id="app-drawer" aria-label="Menu" aria-hidden="true">
-        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.6)</span></div>
+        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.7)</span></div>
         <span id="offline-badge" style="display:none; font-size:10px; color:#ffcc00; margin-bottom:5px;">(Offline)</span>
         <label class="drawer-action" for="video-upload">Open(file)</label>
         <input type="file" id="video-upload" accept="video/*, audio/*" style="display:none;">
@@ -702,6 +702,8 @@
         let videoSession = null;
         let videoGeneration = 0;
         const VIDEO_DELAY_MS = 15000;
+        const VIDEO_INIT_WATCHDOG_MS = 2000;
+        const VIDEO_MAX_AUTO_RETRIES = 2;
         const isIPadVideo = document.documentElement.classList.contains('ipados-menu-safe');
         const videoDiagnostics = []; // 메모리 내 최근 120개 이벤트만 유지
         const isCurrentVideoSession = session => videoSession === session;
@@ -975,7 +977,7 @@
         function videoLog(session, event, extra = {}) {
             // 파일명/경로/Blob URL/프로젝트 ID/본문/오류 메시지는 기록하지 않습니다.
             const detail = {
-                selection: session.generation, attempt: session.attempt,
+                selection: session.generation, attempt: session.attempt, autoRetries: session.autoRetries,
                 elapsedMs: Math.round(performance.now() - session.startedAt),
                 readyState: video.readyState, networkState: video.networkState,
                 errorCode: video.error?.code ?? null,
@@ -1002,7 +1004,7 @@
             if (session.phase === 'restore-failed') {
                 showVideoStatus('영상 준비 완료 · 프로젝트 복원 실패\n기존 저장 데이터 보호를 위해 편집이 잠겼습니다. Open(file)로 다시 선택해 주세요.');
             } else if (!session.metadata) {
-                showVideoStatus(session.delayed ? '영상 정보 로딩이 지연되고 있습니다.\n' + (isIPadVideo ? '메뉴 → Video diagnostics에서 같은 파일을 재시도하거나 Open(file)로 다시 선택하세요.' : '계속 기다리거나 Open(file)로 다시 선택할 수 있습니다.') : '영상 불러오는 중…');
+                showVideoStatus(session.delayed ? '영상 정보 로딩이 지연되고 있습니다.\n' + (isIPadVideo ? '메뉴 → Video diagnostics에서 같은 파일을 재시도하거나 Open(file)로 다시 선택하세요.' : '계속 기다리거나 Open(file)로 다시 선택할 수 있습니다.') : (session.origin === 'auto' ? `영상 자동 재시도 중… (${session.autoRetries}/${VIDEO_MAX_AUTO_RETRIES})` : '영상 불러오는 중…'));
             } else if (session.phase === 'restoring') {
                 showVideoStatus('영상 정보 확인 완료 · 프로젝트 복원 중…');
             } else if (!session.frame) {
@@ -1025,6 +1027,7 @@
         function disposeVideoSession(session) {
             if (!session) return;
             clearTimeout(session.delayTimer);
+            clearTimeout(session.initTimer);
             clearTimeout(session.frameTimer);
             clearInterval(session.pollTimer);
             session.listeners.forEach(([type, listener]) => video.removeEventListener(type, listener));
@@ -1137,6 +1140,7 @@
                 if (diagnosticsDialog.open) diagnosticsRetry.disabled = true;
                 session.phase = 'restoring';
                 clearTimeout(session.delayTimer);
+                clearTimeout(session.initTimer);
                 const dur = video.duration;
                 session.info = { name: session.file.name, size: session.file.size,
                     lastModified: session.file.lastModified, duration: dur };
@@ -1171,16 +1175,34 @@
             }
         }
 
-        function startVideoSession(file, attempt = 1) {
+        // v1.6.7: 실제 iPadOS 로그에서 확인된 NETWORK_EMPTY 상태만 자동 복구합니다.
+        // 로딩이 시작되었거나 리소스가 선택된 경우, 메타데이터가 늦어도 중단하지 않습니다.
+        function checkVideoInitialization(session) {
+            if (!isIPadVideo || !isCurrentVideoSession(session) || session.phase !== 'loading' ||
+                session.metadata || !session.file || !session.url || video.src !== session.url) return;
+            const stuck = !video.error && video.readyState === 0 && video.networkState === 0 &&
+                !video.currentSrc && !session.loadStarted;
+            videoLog(session, 'init-watchdog', { stuck, loadStarted: session.loadStarted,
+                currentSrcPresent: !!video.currentSrc });
+            if (!stuck) return;
+            if (session.autoRetries >= VIDEO_MAX_AUTO_RETRIES) {
+                videoLog(session, 'auto-retry-limit');
+                return; // 기존 15초 지연 안내 및 수동 재시도를 그대로 유지
+            }
+            videoLog(session, 'auto-retry-triggered', { nextAutoRetry: session.autoRetries + 1 });
+            startVideoSession(session.file, session.attempt + 1, session.autoRetries + 1, 'auto');
+        }
+
+        function startVideoSession(file, attempt = 1, autoRetries = 0, origin = 'selection') {
             const previous = videoSession;
-            // iPadOS 최초 시도: src 설정으로 자동 리소스 선택, 명시적 load() 생략.
-            // 수동 재시도는 호출 방식을 교대로 비교(짝수 시도만 명시적 load).
-            const explicitLoad = !isIPadVideo || attempt % 2 === 0;
+            // 실기기에서 성공한 초기화 경로: 새 Object URL + 명시적 load().
+            const explicitLoad = true;
             const session = { generation: ++videoGeneration, file, url: null, phase: 'loading',
-                attempt, explicitLoad, startedAt: performance.now(),
+                attempt, autoRetries, origin, explicitLoad, startedAt: performance.now(), loadStarted: false,
                 metadata: false, frame: false, delayed: false, frameDelayed: false, listeners: [] };
             videoSession = session; // 먼저 이전 비동기 결과를 무효화
-            videoLog(session, attempt === 1 ? 'file-selected' : 'retry-requested', { sizeBytes: file.size, explicitLoad });
+            videoLog(session, origin === 'selection' ? 'file-selected' : 'retry-requested',
+                { sizeBytes: file.size, explicitLoad, origin });
             disposeVideoSession(previous);
             currentVideoId = null;
             currentVideoInfo = null;
@@ -1193,7 +1215,7 @@
             isPointerSwiping = false;
             hideSeekOverlay();
             progressFill.style.width = '0%';
-            showVideoStatus('영상 불러오는 중…');
+            refreshVideoStatus(session);
             try {
                 detachVideoSource(previous);
                 refreshProjectViews();
@@ -1211,7 +1233,9 @@
                     inspectVideoSession(session);
                 }));
                 ['loadstart', 'stalled', 'suspend', 'waiting', 'abort', 'emptied'].forEach(type => listen(type, () => {
-                    if (isCurrentVideoSession(session)) videoLog(session, type);
+                    if (!isCurrentVideoSession(session)) return;
+                    if (type === 'loadstart' && video.currentSrc === session.url) session.loadStarted = true;
+                    videoLog(session, type);
                 }));
                 listen('error', () => {
                     if (isCurrentVideoSession(session) && video.src === session.url && video.error) failVideoSession(session);
@@ -1227,6 +1251,9 @@
                 videoLog(session, 'load-start', { explicitLoad, preload: video.preload });
                 if (explicitLoad) video.load();
                 inspectVideoSession(session);
+                if (isIPadVideo && isCurrentVideoSession(session) && session.phase === 'loading' && !session.metadata) {
+                    session.initTimer = setTimeout(() => checkVideoInitialization(session), VIDEO_INIT_WATCHDOG_MS);
+                }
             } catch (error) {
                 failVideoSession(session, error.name);
             }
@@ -1250,9 +1277,12 @@
         function updateVideoDiagnostics() {
             const session = videoSession;
             const summary = {
-                version: '1.6.6', iPadOS: isIPadVideo,
+                version: '1.6.7', iPadOS: isIPadVideo,
                 standalone: navigator.standalone === true || matchMedia('(display-mode: standalone)').matches,
                 selection: session?.generation ?? null, attempt: session?.attempt ?? null,
+                autoRetries: session?.autoRetries ?? 0, maxAutoRetries: VIDEO_MAX_AUTO_RETRIES,
+                origin: session?.origin ?? null, loadStarted: !!session?.loadStarted,
+                currentSrcPresent: !!video.currentSrc,
                 phase: session?.phase ?? 'idle', elapsedMs: session ? Math.round(performance.now() - session.startedAt) : null,
                 readyState: video.readyState, networkState: video.networkState, errorCode: video.error?.code ?? null,
                 currentSrcMatches: !!session?.url && video.currentSrc === session.url,
@@ -1283,9 +1313,9 @@
         });
         diagnosticsRetry.addEventListener('click', () => {
             if (!canRetryVideo()) { updateVideoDiagnostics(); return; }
-            const { file, attempt } = videoSession;
+            const { file, attempt, autoRetries } = videoSession;
             diagnosticsDialog.close();
-            startVideoSession(file, attempt + 1);
+            startVideoSession(file, attempt + 1, autoRetries, 'manual');
         });
 
 

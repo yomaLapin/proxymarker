@@ -507,7 +507,7 @@
     <!-- v1.5.8: 기존 버튼 ID를 유지하여 기능 로직을 그대로 재사용합니다. -->
     <div id="drawer-backdrop" aria-hidden="true"></div>
     <nav id="app-drawer" aria-label="Menu" aria-hidden="true">
-        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.9)</span></div>
+        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.10)</span></div>
         <span id="offline-badge" style="display:none; font-size:10px; color:#ffcc00; margin-bottom:5px;">(Offline)</span>
         <label class="drawer-action" for="video-upload">Open(file)</label>
         <input type="file" id="video-upload" accept="video/*, audio/*" style="display:none;">
@@ -737,7 +737,7 @@
         function markerLabel(record) {
             const type = state.markers.find(m=>markerKey(m.id)===markerKey(record.markerId));
             const name = type ? type.name : record.name;
-            return `${name || '이름 없는 마커'}-${String(record.sequence).padStart(3,'0')}`;
+            return `${String(record.sequence).padStart(3,'0')}-${name || '이름 없는 마커'}`;
         }
         function escapeMarkerLabel(value) {
             return String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1346,7 +1346,7 @@
         function updateVideoDiagnostics() {
             const session = videoSession;
             const summary = {
-                version: '1.6.9', iPadOS: isIPadVideo,
+                version: '1.6.10', iPadOS: isIPadVideo,
                 standalone: navigator.standalone === true || matchMedia('(display-mode: standalone)').matches,
                 selection: session?.generation ?? null, attempt: session?.attempt ?? null,
                 autoRetries: session?.autoRetries ?? 0, maxAutoRetries: VIDEO_MAX_AUTO_RETRIES,
@@ -1807,7 +1807,7 @@
             
             const payload = {
                 format: "ProxyMarkerBackup",
-                version: "1.6.9", 
+                version: "1.6.10", 
                 exportedAt: new Date().toISOString(),
                 video: { id: currentVideoId, name: currentVideoInfo.name, size: currentVideoInfo.size, lastModified: currentVideoInfo.lastModified, duration: currentVideoInfo.duration },
                 markers: state.markers,

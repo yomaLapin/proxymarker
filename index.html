@@ -135,7 +135,7 @@
         }
         .drawer-bottom-row {
             margin-top: auto; padding-top: 16px; display: grid;
-            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+            grid-template-columns: repeat(3, minmax(0, 1fr));
             gap: 7px; flex-shrink: 0;
         }
         .drawer-bottom-row .drawer-action {
@@ -507,11 +507,10 @@
     <!-- v1.5.8: 기존 버튼 ID를 유지하여 기능 로직을 그대로 재사용합니다. -->
     <div id="drawer-backdrop" aria-hidden="true"></div>
     <nav id="app-drawer" aria-label="Menu" aria-hidden="true">
-        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.7)</span></div>
+        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.8)</span></div>
         <span id="offline-badge" style="display:none; font-size:10px; color:#ffcc00; margin-bottom:5px;">(Offline)</span>
         <label class="drawer-action" for="video-upload">Open(file)</label>
         <input type="file" id="video-upload" accept="video/*, audio/*" style="display:none;">
-        <button id="video-diagnostics-btn" type="button" class="drawer-action">Video diagnostics</button>
         <label class="drawer-action" for="json-load">Load(Markjson)</label>
         <input type="file" id="json-load" accept=".json" style="display:none;">
         <button id="manage-markers" type="button" class="drawer-action">MarkerSet</button>
@@ -528,8 +527,9 @@
         <button id="export-srt-json" type="button" class="drawer-action">Save(SRTjson)</button>
         <button id="export-srt" type="button" class="drawer-action">Save(SRT)</button>
         <div class="drawer-bottom-row">
-            <button id="reset-btn" type="button" class="drawer-action">MarkerReset</button>
-            <button id="fullscreen-btn" type="button" class="drawer-action">FullMode</button>
+            <button id="reset-btn" type="button" class="drawer-action">Reset</button>
+            <button id="video-diagnostics-btn" type="button" class="drawer-action">Log</button>
+            <button id="fullscreen-btn" type="button" class="drawer-action">Full</button>
         </div>
     </nav>
 
@@ -648,7 +648,7 @@
 
 
     <dialog id="video-diagnostics" aria-labelledby="video-diagnostics-title">
-        <h3 id="video-diagnostics-title">Video diagnostics</h3>
+        <h3 id="video-diagnostics-title">Log</h3>
         <textarea id="video-diagnostics-log" readonly aria-label="영상 로딩 진단 로그" spellcheck="false"></textarea>
         <div class="diagnostic-actions">
             <button class="btn" id="video-diagnostics-copy" type="button">로그 복사</button>
@@ -1004,7 +1004,7 @@
             if (session.phase === 'restore-failed') {
                 showVideoStatus('영상 준비 완료 · 프로젝트 복원 실패\n기존 저장 데이터 보호를 위해 편집이 잠겼습니다. Open(file)로 다시 선택해 주세요.');
             } else if (!session.metadata) {
-                showVideoStatus(session.delayed ? '영상 정보 로딩이 지연되고 있습니다.\n' + (isIPadVideo ? '메뉴 → Video diagnostics에서 같은 파일을 재시도하거나 Open(file)로 다시 선택하세요.' : '계속 기다리거나 Open(file)로 다시 선택할 수 있습니다.') : (session.origin === 'auto' ? `영상 자동 재시도 중… (${session.autoRetries}/${VIDEO_MAX_AUTO_RETRIES})` : '영상 불러오는 중…'));
+                showVideoStatus(session.delayed ? '영상 정보 로딩이 지연되고 있습니다.\n' + (isIPadVideo ? '메뉴 → Log에서 같은 파일을 재시도하거나 Open(file)로 다시 선택하세요.' : '계속 기다리거나 Open(file)로 다시 선택할 수 있습니다.') : (session.origin === 'auto' ? `영상 자동 재시도 중… (${session.autoRetries}/${VIDEO_MAX_AUTO_RETRIES})` : '영상 불러오는 중…'));
             } else if (session.phase === 'restoring') {
                 showVideoStatus('영상 정보 확인 완료 · 프로젝트 복원 중…');
             } else if (!session.frame) {
@@ -1057,7 +1057,7 @@
             try { detachVideoSource(session); }
             catch (error) { videoLog(session, 'detach-failed', { errorName: error.name }); }
             const reasons = { 1: '로딩 중단', 2: '파일 읽기 또는 접근 오류', 3: '영상 디코딩 오류', 4: '지원하지 않는 파일 또는 형식' };
-            showVideoStatus(`영상 불러오기 실패 (${reasons[code] || '파일 접근 또는 초기화 오류'}${code ? `, 코드 ${code}` : ''})\n${isIPadVideo && session.file ? '메뉴 → Video diagnostics에서 재시도하거나 Open(file)로 다시 선택해 주세요.' : 'Open(file)로 다시 선택해 주세요.'}`);
+            showVideoStatus(`영상 불러오기 실패 (${reasons[code] || '파일 접근 또는 초기화 오류'}${code ? `, 코드 ${code}` : ''})\n${isIPadVideo && session.file ? '메뉴 → Log에서 재시도하거나 Open(file)로 다시 선택해 주세요.' : 'Open(file)로 다시 선택해 주세요.'}`);
             refreshProjectViews();
         }
 
@@ -1277,7 +1277,7 @@
         function updateVideoDiagnostics() {
             const session = videoSession;
             const summary = {
-                version: '1.6.7', iPadOS: isIPadVideo,
+                version: '1.6.8', iPadOS: isIPadVideo,
                 standalone: navigator.standalone === true || matchMedia('(display-mode: standalone)').matches,
                 selection: session?.generation ?? null, attempt: session?.attempt ?? null,
                 autoRetries: session?.autoRetries ?? 0, maxAutoRetries: VIDEO_MAX_AUTO_RETRIES,

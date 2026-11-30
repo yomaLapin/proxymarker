@@ -507,7 +507,7 @@
     <!-- v1.5.8: 기존 버튼 ID를 유지하여 기능 로직을 그대로 재사용합니다. -->
     <div id="drawer-backdrop" aria-hidden="true"></div>
     <nav id="app-drawer" aria-label="Menu" aria-hidden="true">
-        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.8)</span></div>
+        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.9)</span></div>
         <span id="offline-badge" style="display:none; font-size:10px; color:#ffcc00; margin-bottom:5px;">(Offline)</span>
         <label class="drawer-action" for="video-upload">Open(file)</label>
         <input type="file" id="video-upload" accept="video/*, audio/*" style="display:none;">
@@ -695,7 +695,60 @@
         ];
 
 
-        let state = { markers: [], records: [] };
+        let state = { markers: [], records: [], markerCounters: {} };
+        // Counters store the highest issued number, including deleted records.
+        const markerKey = id => String(id);
+        const validSequence = n => Number.isSafeInteger(n) && n > 0;
+        function mergeMarkerCounters(...sources) {
+            const result = Object.create(null);
+            for (const source of sources) for (const [key, n] of Object.entries(source || {})) {
+                if (validSequence(n)) result[key] = Math.max(result[key] || 0, n);
+            }
+            return result;
+        }
+        function normalizeMarkerProject(records, counters, floor) {
+            if (!Array.isArray(records)) throw new Error('Invalid marker records');
+            const result = records.map(r => ({...r}));
+            const high = mergeMarkerCounters(counters, floor);
+            const seen = new Set();
+            let changed = !counters;
+            for (const r of result) {
+                if (r.markerId == null) throw new Error('Missing marker type ID');
+                const key = markerKey(r.markerId);
+                if (validSequence(r.sequence)) {
+                    const token = JSON.stringify([key, r.sequence]);
+                    if (seen.has(token)) throw new Error('Duplicate marker sequence');
+                    seen.add(token);
+                    if ((high[key] || 0) < r.sequence) { high[key] = r.sequence; changed = true; }
+                } else if (r.sequence != null) throw new Error('Invalid marker sequence');
+            }
+            // Legacy record IDs were Date.now(); ties use original array order.
+            const legacy = result.map((r,i)=>({r,i})).filter(x=>x.r.sequence == null);
+            legacy.sort((a,b)=> (Number.isFinite(a.r.id)?a.r.id:Infinity) - (Number.isFinite(b.r.id)?b.r.id:Infinity) || a.i-b.i);
+            for (const {r} of legacy) { r.sequence = issueMarkerSequence(high,r.markerId); changed = true; }
+            return {records:result, markerCounters:high, changed};
+        }
+        function issueMarkerSequence(counters,id) {
+            const key = markerKey(id), next = (counters[key] || 0) + 1;
+            if (!validSequence(next)) throw new Error('Marker sequence limit');
+            counters[key] = next;
+            return next;
+        }
+        function markerLabel(record) {
+            const type = state.markers.find(m=>markerKey(m.id)===markerKey(record.markerId));
+            const name = type ? type.name : record.name;
+            return `${name || '이름 없는 마커'}-${String(record.sequence).padStart(3,'0')}`;
+        }
+        function escapeMarkerLabel(value) {
+            return String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        }
+        let lastRecordId = 0;
+        function newRecordId() {
+            const used = new Set(state.records.map(r=>r.id));
+            let id = Math.max(Date.now(), lastRecordId + 1);
+            while (used.has(id)) id++;
+            return lastRecordId = id;
+        }
         let currentVideoInfo = null;
         let currentVideoId = null;
         // v1.6.5: 파일 선택마다 별도의 세션. 동일 파일을 다시 선택해도 구분합니다.
@@ -933,7 +986,7 @@
             const project = await dbGet('projects', id);
             // 읽기만 수행하고, 현재 세션인지 확인한 호출자가 한 번에 반영합니다.
             if (project && !Array.isArray(project.records)) throw new Error('Invalid marker project');
-            return project ? project.records : [];
+            return normalizeMarkerProject(project ? project.records : [], project ? project.markerCounters : {});
         }
 
 
@@ -946,6 +999,7 @@
                 lastModified: currentVideoInfo.lastModified,
                 duration: currentVideoInfo.duration,
                 records: state.records,
+                markerCounters: state.markerCounters,
                 updatedAt: new Date().toISOString()
             });
         }
@@ -1081,7 +1135,8 @@
                 refreshProjectViews();
                 return;
             }
-            let records = results[0].value;
+            let markerProject = results[0].value;
+            let records = markerProject.records;
             let restoredSrt = results[1].value;
             let attachSrt = false;
             if (pendingSrtJsonImport) {
@@ -1096,14 +1151,27 @@
             if (window.legacyRecords) {
                 if (confirm('이전에 작업하던 마커 기록이 존재합니다. 이 영상(프로젝트)에 연결하시겠습니까?')) {
                     legacyToSave = window.legacyRecords;
-                    records = legacyToSave;
+                    try { markerProject = normalizeMarkerProject(legacyToSave, null, markerProject.markerCounters); }
+                    catch (error) { session.phase='restore-failed'; refreshVideoStatus(session); refreshProjectViews(); return; }
+                    records = markerProject.records;
                 } else if (confirm('기존 기록을 삭제하시겠습니까?')) {
                     delete window.legacyRecords;
                     localStorage.removeItem('proxyMarkerState');
                 }
             }
+            // Persist one-time migration before enabling editing.
+            if (markerProject.changed && !legacyToSave) {
+                try {
+                    await dbPut('projects', {id:session.id, ...session.info, records, markerCounters:markerProject.markerCounters, updatedAt:new Date().toISOString()});
+                } catch (error) {
+                    if (isCurrentVideoSession(session)) { session.phase='restore-failed'; refreshVideoStatus(session); refreshProjectViews(); }
+                    return;
+                }
+                if (!isCurrentVideoSession(session) || session.phase !== 'restoring') return;
+            }
             // 이 지점부터 화면 반영까지 await 없음: 두 데이터와 프로젝트 ID를 함께 확정.
             state.records = records;
+            state.markerCounters = markerProject.markerCounters;
             srtState = restoredSrt;
             pendingSrtJsonImport = false;
             importedSrtVideoInfo = null;
@@ -1207,6 +1275,7 @@
             currentVideoId = null;
             currentVideoInfo = null;
             state.records = [];
+            state.markerCounters = Object.create(null);
             if (!pendingSrtJsonImport) { srtState = emptySrtState(); importedSrtVideoInfo = null; }
             if (activePointerId !== null && videoContainer.hasPointerCapture(activePointerId)) {
                 videoContainer.releasePointerCapture(activePointerId);
@@ -1277,7 +1346,7 @@
         function updateVideoDiagnostics() {
             const session = videoSession;
             const summary = {
-                version: '1.6.8', iPadOS: isIPadVideo,
+                version: '1.6.9', iPadOS: isIPadVideo,
                 standalone: navigator.standalone === true || matchMedia('(display-mode: standalone)').matches,
                 selection: session?.generation ?? null, attempt: session?.attempt ?? null,
                 autoRetries: session?.autoRetries ?? 0, maxAutoRetries: VIDEO_MAX_AUTO_RETRIES,
@@ -1576,7 +1645,8 @@
 
 
             const record = {
-                id: Date.now(), 
+                id: newRecordId(),
+                sequence: issueMarkerSequence(state.markerCounters, markerInfo.id),
                 time: video.currentTime || 0,
                 markerId: markerInfo.id,
                 name: markerInfo.name,
@@ -1602,7 +1672,7 @@
                     <div class="record-time">${formatTime(record.time)}</div>
                     <div class="record-info">
                         <span class="record-color" style="background-color:${record.color}"></span>
-                        <span>${record.name}</span>
+                        <span>${escapeMarkerLabel(markerLabel(record))}</span>
                         ${record.note ? `<span style="color:#aaa; font-size:11px;">[${record.note}]</span>` : ''}
                     </div>
                     <div class="record-actions">
@@ -1677,7 +1747,16 @@
                     if (data.format !== 'ProxyMarkerBackup') throw new Error("지원하지 않는 파일 형식입니다.");
                     
                     const vidInfo = data.video;
-                    const recs = data.records || [];
+                    const existing = await dbGet('projects', vidInfo.id);
+                    if (generation !== videoGeneration || projectBlocked()) return;
+                    const prior = normalizeMarkerProject(existing?.records || [], existing?.markerCounters || {});
+                    const incoming = (data.records || []).map(r => {
+                        if (r.sequence != null) return r;
+                        const match = prior.records.find(old => old.id === r.id && markerKey(old.markerId) === markerKey(r.markerId));
+                        return match ? {...r, sequence:match.sequence} : r;
+                    });
+                    const imported = normalizeMarkerProject(incoming, data.markerCounters, prior.markerCounters);
+                    const recs = imported.records;
                     const msg = `프로젝트: ${vidInfo.name}\n기록 수: ${recs.length}개\n\n이 프로젝트 데이터를 복원하시겠습니까?`;
                     
                     if (!confirm(msg)) return;
@@ -1690,6 +1769,7 @@
                         lastModified: vidInfo.lastModified,
                         duration: vidInfo.duration,
                         records: recs,
+                        markerCounters: imported.markerCounters,
                         updatedAt: new Date().toISOString()
                     });
 
@@ -1705,6 +1785,7 @@
                     if (generation !== videoGeneration || projectBlocked()) return;
                     if (currentVideoId === vidInfo.id) {
                         state.records = recs;
+                        state.markerCounters = imported.markerCounters;
                         renderMarkerList();
                         renderProgressDots();
                         if (viewRead.classList.contains('active-view')) renderReadView();
@@ -1722,15 +1803,16 @@
 
 
         document.getElementById('export-save').addEventListener('click', () => {
-            if(!currentVideoId || state.records.length === 0) return alert("저장할 프로젝트/마커 기록이 없습니다.");
+            if(!currentVideoId) return alert("저장할 프로젝트/마커 기록이 없습니다.");
             
             const payload = {
                 format: "ProxyMarkerBackup",
-                version: "1.4.2", 
+                version: "1.6.9", 
                 exportedAt: new Date().toISOString(),
                 video: { id: currentVideoId, name: currentVideoInfo.name, size: currentVideoInfo.size, lastModified: currentVideoInfo.lastModified, duration: currentVideoInfo.duration },
                 markers: state.markers,
-                records: state.records
+                records: state.records,
+                markerCounters: state.markerCounters
             };
             
             const jsonString = JSON.stringify(payload, null, 2);
@@ -1784,6 +1866,7 @@
         closeModalBtn.addEventListener('click', async () => {
             await saveGlobalSettings();
             renderMarkerPad();
+            refreshProjectViews();
             modalOverlay.style.display = 'none';
         });
 
@@ -1805,7 +1888,7 @@
         window.updateMarkerColor = (idx, val) => { state.markers[idx].color = val; };
         window.removeMarkerType = (idx) => { state.markers.splice(idx, 1); renderMarkerEditModal(); };
         addMarkerBtn.addEventListener('click', () => {
-            state.markers.push({ id: Date.now(), name: '새 마커', color: '#888888' });
+            state.markers.push({ id: 'type-' + crypto.randomUUID(), name: '새 마커', color: '#888888' });
             renderMarkerEditModal();
         });
 
@@ -2018,7 +2101,7 @@
                 const eventNo = String(index + 1).padStart(3, '0');
                 // 동일 프레임의 모든 기록을 하나의 마커 텍스트에 통합합니다.
                 const descriptions = records.map((record, i) => {
-                    const name = safeEdlText(record.name) || '이름 없는 마커';
+                    const name = safeEdlText(markerLabel(record)) || '이름 없는 마커';
                     const note = safeEdlText(record.note);
                     const entry = note ? `${name} [메모: ${note}]` : name;
                     return records.length > 1 ? `[${i + 1}] ${entry}` : entry;
@@ -2131,7 +2214,7 @@
                     </div>
                     <div class="read-item-mid">
                         <span class="record-color" style="background-color:${record.color}"></span>
-                        <strong>${record.name}</strong>
+                        <strong>${escapeMarkerLabel(markerLabel(record))}</strong>
                     </div>
                     ${record.note ? `<div class="read-item-bottom">${record.note}</div>` : ''}
                 `;
@@ -2360,7 +2443,7 @@
                 const chip = document.createElement('button');
                 chip.type = 'button';
                 chip.className = 'srt-marker-chip';
-                chip.title = `${record.name} · ${formatTime(record.time)}`;
+                chip.title = `${markerLabel(record)} · ${formatTime(record.time)}`;
                 const dot = document.createElement('span');
                 dot.className = 'srt-marker-dot';
                 dot.style.backgroundColor = /^#[0-9a-f]{3,8}$/i.test(record.color || '') ? record.color : '#bbb';

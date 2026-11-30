@@ -507,7 +507,7 @@
     <!-- v1.5.8: 기존 버튼 ID를 유지하여 기능 로직을 그대로 재사용합니다. -->
     <div id="drawer-backdrop" aria-hidden="true"></div>
     <nav id="app-drawer" aria-label="Menu" aria-hidden="true">
-        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.10)</span></div>
+        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.11)</span></div>
         <span id="offline-badge" style="display:none; font-size:10px; color:#ffcc00; margin-bottom:5px;">(Offline)</span>
         <label class="drawer-action" for="video-upload">Open(file)</label>
         <input type="file" id="video-upload" accept="video/*, audio/*" style="display:none;">
@@ -696,37 +696,45 @@
 
 
         let state = { markers: [], records: [], markerCounters: {} };
-        // Counters store the highest issued number, including deleted records.
+        // v1.6.11: sequence is a dense creation-order rank within each marker type.
         const markerKey = id => String(id);
         const validSequence = n => Number.isSafeInteger(n) && n > 0;
-        function mergeMarkerCounters(...sources) {
-            const result = Object.create(null);
-            for (const source of sources) for (const [key, n] of Object.entries(source || {})) {
-                if (validSequence(n)) result[key] = Math.max(result[key] || 0, n);
-            }
-            return result;
-        }
-        function normalizeMarkerProject(records, counters, floor) {
-            if (!Array.isArray(records)) throw new Error('Invalid marker records');
+        function normalizeMarkerProject(records, counters) {
+            if (!Array.isArray(records)) throw new Error('마커 기록 배열이 올바르지 않습니다.');
             const result = records.map(r => ({...r}));
-            const high = mergeMarkerCounters(counters, floor);
-            const seen = new Set();
+            const groups = new Map(), high = Object.create(null);
             let changed = !counters;
-            for (const r of result) {
-                if (r.markerId == null) throw new Error('Missing marker type ID');
+            result.forEach((r,i) => {
+                if (r.markerId == null) throw new Error('마커 종류 ID가 없습니다.');
                 const key = markerKey(r.markerId);
-                if (validSequence(r.sequence)) {
-                    const token = JSON.stringify([key, r.sequence]);
-                    if (seen.has(token)) throw new Error('Duplicate marker sequence');
-                    seen.add(token);
-                    if ((high[key] || 0) < r.sequence) { high[key] = r.sequence; changed = true; }
-                } else if (r.sequence != null) throw new Error('Invalid marker sequence');
+                if (r.sequence != null && !validSequence(r.sequence)) throw new Error('마커 순번이 올바르지 않습니다.');
+                if (!groups.has(key)) groups.set(key, []);
+                groups.get(key).push({r,i});
+            });
+            for (const [key, group] of groups) {
+                const seen = new Set();
+                for (const {r} of group) if (validSequence(r.sequence)) {
+                    if (seen.has(r.sequence)) throw new Error('중복된 마커 순번이 있습니다.');
+                    seen.add(r.sequence);
+                }
+                // Existing sequence preserves creation order; legacy records use numeric IDs.
+                group.sort((a,b) => {
+                    const aa=validSequence(a.r.sequence), bb=validSequence(b.r.sequence);
+                    if (aa && bb) return a.r.sequence-b.r.sequence;
+                    if (aa !== bb) return aa ? -1 : 1;
+                    return (Number.isFinite(a.r.id)?a.r.id:Infinity)-(Number.isFinite(b.r.id)?b.r.id:Infinity) || a.i-b.i;
+                });
+                group.forEach(({r},i)=>{ if(r.sequence!==i+1) changed=true; r.sequence=i+1; });
+                high[key]=group.length;
             }
-            // Legacy record IDs were Date.now(); ties use original array order.
-            const legacy = result.map((r,i)=>({r,i})).filter(x=>x.r.sequence == null);
-            legacy.sort((a,b)=> (Number.isFinite(a.r.id)?a.r.id:Infinity) - (Number.isFinite(b.r.id)?b.r.id:Infinity) || a.i-b.i);
-            for (const {r} of legacy) { r.sequence = issueMarkerSequence(high,r.markerId); changed = true; }
+            if (Object.keys(counters || {}).length !== Object.keys(high).length ||
+                Object.keys(high).some(k=>counters?.[k]!==high[k])) changed=true;
             return {records:result, markerCounters:high, changed};
+        }
+        function compactMarkerRecords() {
+            const compacted = normalizeMarkerProject(state.records,state.markerCounters);
+            state.records=compacted.records;
+            state.markerCounters=compacted.markerCounters;
         }
         function issueMarkerSequence(counters,id) {
             const key = markerKey(id), next = (counters[key] || 0) + 1;
@@ -751,6 +759,7 @@
         }
         let currentVideoInfo = null;
         let currentVideoId = null;
+        let markerImportBusy = false;
         // v1.6.5: 파일 선택마다 별도의 세션. 동일 파일을 다시 선택해도 구분합니다.
         let videoSession = null;
         let videoGeneration = 0;
@@ -982,13 +991,55 @@
         }
 
 
-        async function loadProject(id) {
-            const project = await dbGet('projects', id);
-            // 읽기만 수행하고, 현재 세션인지 확인한 호출자가 한 번에 반영합니다.
-            if (project && !Array.isArray(project.records)) throw new Error('Invalid marker project');
-            return normalizeMarkerProject(project ? project.records : [], project ? project.markerCounters : {});
+        function dbAllProjects() {
+            return new Promise((resolve,reject)=>{
+                const request=db.transaction('projects','readonly').objectStore('projects').getAll();
+                request.onsuccess=()=>resolve(request.result);
+                request.onerror=()=>reject(request.error);
+            });
         }
-
+        function dbPutProjectBatch(projects) {
+            return new Promise((resolve,reject)=>{
+                const tx=db.transaction('projects','readwrite');
+                const store=tx.objectStore('projects');
+                for(const project of projects) store.put(project);
+                tx.oncomplete=()=>resolve();
+                tx.onabort=()=>reject(tx.error || new Error('프로젝트 저장 중단'));
+                tx.onerror=()=>reject(tx.error || new Error('프로젝트 저장 실패'));
+            });
+        }
+        function sameVideoMetadata(a,b) {
+            return !!a && !!b && a.name===b.name && a.size===b.size &&
+                Number.isFinite(a.duration) && Number.isFinite(b.duration) && Math.abs(a.duration-b.duration)<=1;
+        }
+        function makeMarkerProject(id,info,normalized,extra={}) {
+            return {...extra,id,name:info.name,size:info.size,lastModified:info.lastModified,duration:info.duration,
+                records:normalized.records,markerCounters:normalized.markerCounters,updatedAt:new Date().toISOString()};
+        }
+        async function loadProject(id) {
+            const project=await dbGet('projects',id);
+            const normalized=normalizeMarkerProject(project ? project.records : [],project ? project.markerCounters : {});
+            return {...normalized,stored:project || null};
+        }
+        function parseMarkerBackup(raw) {
+            const data=JSON.parse(String(raw).replace(/^\uFEFF/,''));
+            if (data?.format==='ProxyMarkerSRTBackup') throw new Error('SRTjson 파일입니다. Load(SRTjson)을 사용해 주세요.');
+            if (data?.format!=='ProxyMarkerBackup') throw new Error('Markjson 백업 형식이 아닙니다. Save(Markjson)으로 만든 파일을 선택해 주세요.');
+            const v=data.video;
+            if (!v || typeof v.id!=='string' || !v.id || typeof v.name!=='string' || !v.name ||
+                !Number.isFinite(v.size) || v.size<0 || !Number.isFinite(v.lastModified) || !Number.isFinite(v.duration) || v.duration<0)
+                throw new Error('백업 영상 정보가 올바르지 않습니다.');
+            if (!Array.isArray(data.records)) throw new Error('마커 기록 배열이 없습니다.');
+            const ids=new Set();
+            for (const r of data.records) {
+                if (!r || !Number.isSafeInteger(r.id) || ids.has(r.id) || !Number.isFinite(r.time) || r.time<0 || r.markerId==null)
+                    throw new Error('마커 ID 또는 시간 정보가 올바르지 않습니다.');
+                ids.add(r.id);
+            }
+            if (data.markers!=null && (!Array.isArray(data.markers) || data.markers.some(m=>!m || m.id==null || typeof m.name!=='string' || typeof m.color!=='string') || new Set(data.markers.map(m=>markerKey(m.id))).size!==data.markers.length))
+                throw new Error('공통 마커 설정 형식이 올바르지 않습니다.');
+            return {data,normalized:normalizeMarkerProject(data.records,data.markerCounters)};
+        }
 
         async function saveProject() {
             if (!currentVideoId) return;
@@ -1136,6 +1187,20 @@
                 return;
             }
             let markerProject = results[0].value;
+            let linkedSource = null;
+            let pendingNotice = '';
+            // An import made before selecting a video survives PWA restart in its source project.
+            if (!markerProject.stored?.pendingMarkerImport) {
+                const pending = (await dbAllProjects()).filter(p=>p.id!==session.id && p.pendingMarkerImport===true && sameVideoMetadata(p,session.info));
+                if (!isCurrentVideoSession(session) || session.phase !== 'restoring') return;
+                if (pending.length===1) {
+                    const source=pending[0];
+                    if (confirm(`다른 기기에서 가져온 마커 백업을 찾았습니다.\n백업 영상: ${source.name}\n현재 영상: ${session.info.name}\n마커: ${source.records.length}개\n현재 프로젝트의 기록 ${markerProject.records.length}개를 교체합니다.\n파일 이름·크기·영상 길이는 일치하지만 파일 ID가 다릅니다. 같은 영상인지 확인 후 연결하시겠습니까?`)) {
+                        markerProject={...normalizeMarkerProject(source.records,source.markerCounters),stored:markerProject.stored,changed:true};
+                        linkedSource=source;
+                    } else pendingNotice='백업은 원래 프로젝트에 보관되어 있습니다. 현재 영상에 연결하려면 Load(Markjson)을 다시 실행하세요.';
+                } else if (pending.length>1) pendingNotice='연결 가능한 백업이 여러 개 있습니다. 현재 영상에서 Load(Markjson)으로 원하는 백업을 선택하세요.';
+            }
             let records = markerProject.records;
             let restoredSrt = results[1].value;
             let attachSrt = false;
@@ -1148,10 +1213,10 @@
                 if (attachSrt) restoredSrt = srtState;
             }
             let legacyToSave = null;
-            if (window.legacyRecords) {
+            if (window.legacyRecords && !linkedSource && !markerProject.stored?.pendingMarkerImport) {
                 if (confirm('이전에 작업하던 마커 기록이 존재합니다. 이 영상(프로젝트)에 연결하시겠습니까?')) {
                     legacyToSave = window.legacyRecords;
-                    try { markerProject = normalizeMarkerProject(legacyToSave, null, markerProject.markerCounters); }
+                    try { markerProject = normalizeMarkerProject(legacyToSave, null); }
                     catch (error) { session.phase='restore-failed'; refreshVideoStatus(session); refreshProjectViews(); return; }
                     records = markerProject.records;
                 } else if (confirm('기존 기록을 삭제하시겠습니까?')) {
@@ -1160,9 +1225,10 @@
                 }
             }
             // Persist one-time migration before enabling editing.
-            if (markerProject.changed && !legacyToSave) {
+            if ((markerProject.changed || linkedSource || markerProject.stored?.pendingMarkerImport) && !legacyToSave) {
                 try {
-                    await dbPut('projects', {id:session.id, ...session.info, records, markerCounters:markerProject.markerCounters, updatedAt:new Date().toISOString()});
+                    const target=makeMarkerProject(session.id,session.info,markerProject,{...markerProject.stored,pendingMarkerImport:false});
+                    await dbPutProjectBatch(linkedSource ? [target,{...linkedSource,pendingMarkerImport:false}] : [target]);
                 } catch (error) {
                     if (isCurrentVideoSession(session)) { session.phase='restore-failed'; refreshVideoStatus(session); refreshProjectViews(); }
                     return;
@@ -1181,6 +1247,8 @@
             refreshProjectViews();
             refreshVideoStatus(session);
             videoLog(session, 'project-restore-complete');
+            if (linkedSource) alert(`마커 ${records.length}개를 현재 영상에 연결했습니다.`);
+            else if (pendingNotice) alert(pendingNotice);
             // 기존 명시적 백업 연결 동작은 유지. 저장은 확정된 ID의 스냅샷으로 수행합니다.
             if (attachSrt) {
                 saveSrtProject().catch(() => {}); // 기존 저장 오류 안내 사용
@@ -1330,11 +1398,11 @@
 
         // iPadOS에서는 선택 직후 input.value를 비우지 않습니다. 새 선택을 직접 열 때만
         // 이전 값을 지워 동일 파일 선택을 허용하고, 진행 중 File 참조는 세션에 유지합니다.
-        fileInput.addEventListener('click', () => { if (isIPadVideo) fileInput.value = ''; });
+        fileInput.addEventListener('click', e => { if (markerImportBusy) { e.preventDefault(); return; } if (isIPadVideo) fileInput.value = ''; });
         fileInput.addEventListener('change', e => {
             const file = e.target.files?.[0];
             if (!isIPadVideo) e.target.value = '';
-            if (file) startVideoSession(file);
+            if (file && !markerImportBusy) startVideoSession(file);
         });
 
         const diagnosticsDialog = document.getElementById('video-diagnostics');
@@ -1346,7 +1414,7 @@
         function updateVideoDiagnostics() {
             const session = videoSession;
             const summary = {
-                version: '1.6.10', iPadOS: isIPadVideo,
+                version: '1.6.11', iPadOS: isIPadVideo,
                 standalone: navigator.standalone === true || matchMedia('(display-mode: standalone)').matches,
                 selection: session?.generation ?? null, attempt: session?.attempt ?? null,
                 autoRetries: session?.autoRetries ?? 0, maxAutoRetries: VIDEO_MAX_AUTO_RETRIES,
@@ -1641,7 +1709,7 @@
 
 
         async function addRecord(markerInfo) {
-            if (!projectReady()) return;
+            if (!projectReady() || markerImportBusy) return;
 
 
             const record = {
@@ -1694,7 +1762,7 @@
 
 
         window.editNote = async (recordId) => {
-            if (!currentVideoId) return;
+            if (!currentVideoId || markerImportBusy) return;
             const record = state.records.find(r => r.id === recordId);
             if(record) {
                 const newNote = prompt("메모를 입력하세요:", record.note);
@@ -1709,8 +1777,9 @@
 
 
         window.deleteRecord = async (recordId) => {
-            if (!currentVideoId) return;
+            if (!currentVideoId || markerImportBusy) return;
             state.records = state.records.filter(r => r.id !== recordId);
+            compactMarkerRecords();
             await saveProject();
             renderMarkerList();
             renderProgressDots();
@@ -1719,10 +1788,12 @@
 
 
         resetBtn.addEventListener('click', async () => {
+            if (markerImportBusy) return;
             if (!currentVideoId) { alert("선택된 영상이 없습니다."); return; }
             
             if (confirm(`현재 영상에 기록된 모든 마커가 삭제됩니다.\n(※ 불러온 영상 및 현재 재생 위치는 유지됩니다)\n\n정말 초기화하시겠습니까?`)) {
                 state.records = [];
+                compactMarkerRecords();
                 await saveProject();
                 renderMarkerList();
                 renderProgressDots();
@@ -1733,72 +1804,57 @@
         });
 
 
-        jsonLoadInput.addEventListener('change', (e) => {
+        jsonLoadInput.addEventListener('change', async (e) => {
             const file = e.target.files[0];
             e.target.value = '';
-            if (!file) return;
+            if (!file || markerImportBusy) return;
             if (projectBlocked()) return alert('영상과 프로젝트 준비가 완료된 후 다시 시도해 주세요.');
-            const generation = videoGeneration;
-            const reader = new FileReader();
-            reader.onload = async (ev) => {
-                try {
-                    if (generation !== videoGeneration || projectBlocked()) return;
-                    const data = JSON.parse(ev.target.result);
-                    if (data.format !== 'ProxyMarkerBackup') throw new Error("지원하지 않는 파일 형식입니다.");
-                    
-                    const vidInfo = data.video;
-                    const existing = await dbGet('projects', vidInfo.id);
-                    if (generation !== videoGeneration || projectBlocked()) return;
-                    const prior = normalizeMarkerProject(existing?.records || [], existing?.markerCounters || {});
-                    const incoming = (data.records || []).map(r => {
-                        if (r.sequence != null) return r;
-                        const match = prior.records.find(old => old.id === r.id && markerKey(old.markerId) === markerKey(r.markerId));
-                        return match ? {...r, sequence:match.sequence} : r;
-                    });
-                    const imported = normalizeMarkerProject(incoming, data.markerCounters, prior.markerCounters);
-                    const recs = imported.records;
-                    const msg = `프로젝트: ${vidInfo.name}\n기록 수: ${recs.length}개\n\n이 프로젝트 데이터를 복원하시겠습니까?`;
-                    
-                    if (!confirm(msg)) return;
-
-
-                    await dbPut('projects', {
-                        id: vidInfo.id,
-                        name: vidInfo.name,
-                        size: vidInfo.size,
-                        lastModified: vidInfo.lastModified,
-                        duration: vidInfo.duration,
-                        records: recs,
-                        markerCounters: imported.markerCounters,
-                        updatedAt: new Date().toISOString()
-                    });
-
-
-                    if (generation !== videoGeneration || projectBlocked()) return;
-                    if (data.markers && confirm("백업 파일의 공통 마커 설정(이름/색상)을 덮어쓰시겠습니까?")) {
-                        state.markers = data.markers;
-                        await saveGlobalSettings();
-                        renderMarkerPad();
-                    }
-
-
-                    if (generation !== videoGeneration || projectBlocked()) return;
-                    if (currentVideoId === vidInfo.id) {
-                        state.records = recs;
-                        state.markerCounters = imported.markerCounters;
-                        renderMarkerList();
-                        renderProgressDots();
-                        if (viewRead.classList.contains('active-view')) renderReadView();
-                        alert("현재 화면에 복원된 데이터가 적용되었습니다.");
-                    } else {
-                        alert("데이터가 보관되었습니다. 해당 영상을 불러오면 연결됩니다.");
-                    }
-                } catch(err) {
-                    if (generation === videoGeneration) alert("백업 파일 읽기 실패: " + err.message);
+            const generation=videoGeneration;
+            markerImportBusy=true;
+            try {
+                await appReady;
+                const {data,normalized}=parseMarkerBackup(await file.text());
+                if (generation!==videoGeneration || projectBlocked()) return;
+                const vidInfo=data.video;
+                const activeId=currentVideoId;
+                const activeInfo=currentVideoInfo;
+                const mismatch=activeId && activeId!==vidInfo.id;
+                if (mismatch && !sameVideoMetadata(vidInfo,activeInfo)) {
+                    alert('백업과 현재 영상의 이름·크기 또는 길이가 다릅니다. 동일한 원본 영상을 선택한 뒤 다시 가져오세요.');
+                    return;
                 }
-                e.target.value = '';
-            };
-            reader.readAsText(file);
+                const targetId=activeId || vidInfo.id, targetInfo=activeInfo || vidInfo;
+                const existing=await dbGet('projects',targetId);
+                const source= mismatch ? await dbGet('projects',vidInfo.id) : null;
+                if (generation!==videoGeneration || projectBlocked()) return;
+                const msg=`백업 영상: ${vidInfo.name}\n마커: ${normalized.records.length}개\n기존 기록: ${existing?.records?.length || 0}개\n\n` +
+                    (mismatch ? '영상 ID는 다르지만 이름·크기·길이가 일치합니다. 같은 영상인지 확인 후 현재 영상의 마커를 교체하시겠습니까?' : activeId ? '현재 영상의 마커를 교체하시겠습니까?' : '백업을 저장하고 동일 영상 선택 시 연결하시겠습니까?');
+                if (!confirm(msg)) return;
+                const sync=Array.isArray(data.markers) && confirm('백업 파일의 공통 마커 설정(이름/색상)을 덮어쓰시겠습니까?');
+                const target=makeMarkerProject(targetId,targetInfo,normalized,{...existing,pendingMarkerImport:!activeId});
+                await dbPutProjectBatch(source?.pendingMarkerImport ? [target,{...source,pendingMarkerImport:false}] : [target]);
+                if (generation!==videoGeneration || projectBlocked()) return;
+                // Apply only after durable project save, and distinguish saved vs attached.
+                if (activeId===currentVideoId && activeId) {
+                    state.records=normalized.records;
+                    state.markerCounters=normalized.markerCounters;
+                    refreshProjectViews();
+                }
+                if (sync) {
+                    const priorMarkers=state.markers;
+                    state.markers=data.markers;
+                    try { await saveGlobalSettings(); }
+                    catch(error) { state.markers=priorMarkers; renderMarkerPad(); throw new Error('마커 기록은 저장되었으나 공통 마커 설정 저장에 실패했습니다.'); }
+                    renderMarkerPad();
+                    refreshProjectViews();
+                }
+                if (generation!==videoGeneration || projectBlocked()) return;
+                if (activeId) alert(`현재 영상에 마커 ${normalized.records.length}개를 복원했습니다.`);
+                else alert(`마커 ${normalized.records.length}개를 백업 영상 ID에 저장했습니다. 동일 영상을 불러오세요. 다른 기기에서 영상 ID가 달라지면 연결 확인이 표시됩니다.`);
+            } catch(err) {
+                console.error('Markjson import failed',err);
+                if (generation===videoGeneration) alert('백업 파일 읽기 실패: '+err.message);
+            } finally { markerImportBusy=false; }
         });
 
 
@@ -1807,7 +1863,7 @@
             
             const payload = {
                 format: "ProxyMarkerBackup",
-                version: "1.6.10", 
+                version: "1.6.11", 
                 exportedAt: new Date().toISOString(),
                 video: { id: currentVideoId, name: currentVideoInfo.name, size: currentVideoInfo.size, lastModified: currentVideoInfo.lastModified, duration: currentVideoInfo.duration },
                 markers: state.markers,
@@ -2222,7 +2278,7 @@
 
                 const checkbox = item.querySelector('.complete-checkbox');
                 checkbox.addEventListener('change', async (e) => {
-                    if (!currentVideoId) return;
+                    if (!currentVideoId || markerImportBusy) return;
                     const rec = state.records.find(r => r.id === record.id);
                     if (rec) {
                         rec.isCompleted = e.target.checked;

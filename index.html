@@ -507,7 +507,7 @@
     <!-- v1.5.8: 기존 버튼 ID를 유지하여 기능 로직을 그대로 재사용합니다. -->
     <div id="drawer-backdrop" aria-hidden="true"></div>
     <nav id="app-drawer" aria-label="Menu" aria-hidden="true">
-        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.11)</span></div>
+        <div class="drawer-head"><span class="drawer-title">Menu</span><span class="drawer-version">yomaLapin(v1.6.12)</span></div>
         <span id="offline-badge" style="display:none; font-size:10px; color:#ffcc00; margin-bottom:5px;">(Offline)</span>
         <label class="drawer-action" for="video-upload">Open(file)</label>
         <input type="file" id="video-upload" accept="video/*, audio/*" style="display:none;">
@@ -1012,6 +1012,32 @@
             return !!a && !!b && a.name===b.name && a.size===b.size &&
                 Number.isFinite(a.duration) && Number.isFinite(b.duration) && Math.abs(a.duration-b.duration)<=1;
         }
+        function describeMarkerVideoComparison(source, target) {
+            const same = sameVideoMetadata(source,target);
+            const duration = v => Number.isFinite(v) ? v.toFixed(3) + '초' : '확인 불가';
+            const size = v => Number.isFinite(v) ? v.toLocaleString('ko-KR') + ' bytes' : '확인 불가';
+            const differences = [];
+            if (source.name !== target.name) differences.push('파일 이름');
+            if (source.size !== target.size) differences.push('파일 크기');
+            if (!Number.isFinite(source.duration) || !Number.isFinite(target.duration) || Math.abs(source.duration-target.duration)>1) differences.push('영상 길이(1초 초과)');
+            const comparison = [
+                '백업 영상: ' + source.name,
+                '현재 영상: ' + target.name,
+                '크기(백업 / 현재): ' + size(source.size) + ' / ' + size(target.size),
+                '길이(백업 / 현재): ' + duration(source.duration) + ' / ' + duration(target.duration)
+            ].join('\n');
+            return comparison + '\n\n' + (same
+                ? '영상 정보가 기존 일치 기준을 충족합니다. 같은 영상인지 확인해 주세요.'
+                : '영상 정보 불일치: ' + differences.join(', ') + '\n다른 영상에 연결하면 마커 위치가 정확하지 않을 수 있습니다. 동일한 영상인지 직접 확인해 주세요.');
+        }
+        function markerTimeRangeIssue(records, duration) {
+            if (!Number.isFinite(duration) || duration < 0) return '영상 길이를 확인할 수 없습니다. 마커를 연결하지 않았습니다.';
+            // 1ms is only a floating-point tolerance; never alter or discard marker times.
+            const outside = records.filter(r=>!Number.isFinite(r.time) || r.time<0 || r.time>duration+0.001);
+            if (!outside.length) return '';
+            const latest = outside.reduce((max,r)=>Number.isFinite(r.time)?Math.max(max,r.time):max,0);
+            return '현재 영상 범위를 벗어난 마커가 ' + outside.length + '개 있습니다.\n영상 길이: ' + duration.toFixed(3) + '초 / 범위 초과 기록 중 최종 시간: ' + latest.toFixed(3) + '초\n기존 기록과 백업은 변경하지 않았습니다. 올바른 영상을 선택해 주세요.';
+        }
         function makeMarkerProject(id,info,normalized,extra={}) {
             return {...extra,id,name:info.name,size:info.size,lastModified:info.lastModified,duration:info.duration,
                 records:normalized.records,markerCounters:normalized.markerCounters,updatedAt:new Date().toISOString()};
@@ -1190,16 +1216,34 @@
             let linkedSource = null;
             let pendingNotice = '';
             // An import made before selecting a video survives PWA restart in its source project.
-            if (!markerProject.stored?.pendingMarkerImport) {
-                const pending = (await dbAllProjects()).filter(p=>p.id!==session.id && p.pendingMarkerImport===true && sameVideoMetadata(p,session.info));
+            if (markerProject.stored?.pendingMarkerImport) {
+                const issue = markerTimeRangeIssue(markerProject.records,session.info.duration);
+                if (issue) {
+                    session.phase = 'restore-failed';
+                    refreshVideoStatus(session);
+                    refreshProjectViews();
+                    alert(issue);
+                    return;
+                }
+            } else {
+                const pending = (await dbAllProjects()).filter(p=>p.id!==session.id && p.pendingMarkerImport===true);
                 if (!isCurrentVideoSession(session) || session.phase !== 'restoring') return;
-                if (pending.length===1) {
-                    const source=pending[0];
-                    if (confirm(`다른 기기에서 가져온 마커 백업을 찾았습니다.\n백업 영상: ${source.name}\n현재 영상: ${session.info.name}\n마커: ${source.records.length}개\n현재 프로젝트의 기록 ${markerProject.records.length}개를 교체합니다.\n파일 이름·크기·영상 길이는 일치하지만 파일 ID가 다릅니다. 같은 영상인지 확인 후 연결하시겠습니까?`)) {
-                        markerProject={...normalizeMarkerProject(source.records,source.markerCounters),stored:markerProject.stored,changed:true};
+                const matching = pending.filter(p=>sameVideoMetadata(p,session.info));
+                // Prefer metadata matches. If there is just one pending backup, allow manual linkage even with differences.
+                const candidates = matching.length ? matching : pending;
+                if (candidates.length===1) {
+                    const source=candidates[0];
+                    const normalized = normalizeMarkerProject(source.records,source.markerCounters);
+                    const issue = markerTimeRangeIssue(normalized.records,session.info.duration);
+                    if (issue) {
+                        pendingNotice=issue + '\n미연결 백업은 그대로 보관되어 있습니다.';
+                    } else if (confirm('다른 기기에서 가져온 마커 백업을 찾았습니다.\n' +
+                        describeMarkerVideoComparison(source,session.info) +
+                        '\n\n마커: ' + normalized.records.length + '개\n현재 프로젝트의 기록 ' + markerProject.records.length + '개를 교체합니다.\n현재 영상에 연결하시겠습니까?')) {
+                        markerProject={...normalized,stored:markerProject.stored,changed:true};
                         linkedSource=source;
                     } else pendingNotice='백업은 원래 프로젝트에 보관되어 있습니다. 현재 영상에 연결하려면 Load(Markjson)을 다시 실행하세요.';
-                } else if (pending.length>1) pendingNotice='연결 가능한 백업이 여러 개 있습니다. 현재 영상에서 Load(Markjson)으로 원하는 백업을 선택하세요.';
+                } else if (candidates.length>1) pendingNotice='미연결 백업이 여러 개 있습니다. 현재 영상에서 Load(Markjson)으로 원하는 백업을 선택하세요.';
             }
             let records = markerProject.records;
             let restoredSrt = results[1].value;
@@ -1414,7 +1458,7 @@
         function updateVideoDiagnostics() {
             const session = videoSession;
             const summary = {
-                version: '1.6.11', iPadOS: isIPadVideo,
+                version: '1.6.12', iPadOS: isIPadVideo,
                 standalone: navigator.standalone === true || matchMedia('(display-mode: standalone)').matches,
                 selection: session?.generation ?? null, attempt: session?.attempt ?? null,
                 autoRetries: session?.autoRetries ?? 0, maxAutoRetries: VIDEO_MAX_AUTO_RETRIES,
@@ -1819,16 +1863,20 @@
                 const activeId=currentVideoId;
                 const activeInfo=currentVideoInfo;
                 const mismatch=activeId && activeId!==vidInfo.id;
-                if (mismatch && !sameVideoMetadata(vidInfo,activeInfo)) {
-                    alert('백업과 현재 영상의 이름·크기 또는 길이가 다릅니다. 동일한 원본 영상을 선택한 뒤 다시 가져오세요.');
+                const rangeIssue=markerTimeRangeIssue(normalized.records,(activeInfo || vidInfo).duration);
+                if (rangeIssue) {
+                    alert(rangeIssue);
                     return;
                 }
                 const targetId=activeId || vidInfo.id, targetInfo=activeInfo || vidInfo;
                 const existing=await dbGet('projects',targetId);
                 const source= mismatch ? await dbGet('projects',vidInfo.id) : null;
                 if (generation!==videoGeneration || projectBlocked()) return;
-                const msg=`백업 영상: ${vidInfo.name}\n마커: ${normalized.records.length}개\n기존 기록: ${existing?.records?.length || 0}개\n\n` +
-                    (mismatch ? '영상 ID는 다르지만 이름·크기·길이가 일치합니다. 같은 영상인지 확인 후 현재 영상의 마커를 교체하시겠습니까?' : activeId ? '현재 영상의 마커를 교체하시겠습니까?' : '백업을 저장하고 동일 영상 선택 시 연결하시겠습니까?');
+                const comparison = activeId
+                    ? describeMarkerVideoComparison(vidInfo,activeInfo)
+                    : '백업 영상: ' + vidInfo.name;
+                const msg=comparison + '\n\n마커: ' + normalized.records.length + '개\n기존 기록: ' + (existing?.records?.length || 0) + '개\n\n' +
+                    (activeId ? '현재 영상의 마커를 교체하시겠습니까?' : '백업을 저장하고 영상 선택 시 연결하시겠습니까?');
                 if (!confirm(msg)) return;
                 const sync=Array.isArray(data.markers) && confirm('백업 파일의 공통 마커 설정(이름/색상)을 덮어쓰시겠습니까?');
                 const target=makeMarkerProject(targetId,targetInfo,normalized,{...existing,pendingMarkerImport:!activeId});
@@ -1863,7 +1911,7 @@
             
             const payload = {
                 format: "ProxyMarkerBackup",
-                version: "1.6.11", 
+                version: "1.6.12", 
                 exportedAt: new Date().toISOString(),
                 video: { id: currentVideoId, name: currentVideoInfo.name, size: currentVideoInfo.size, lastModified: currentVideoInfo.lastModified, duration: currentVideoInfo.duration },
                 markers: state.markers,
